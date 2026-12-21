@@ -113,6 +113,53 @@ function forRepository<Shape extends z.ZodRawShape>(shape: Shape) {
   return z.object({ repositoryPath: z.string().min(1), ...shape });
 }
 
+const providerId = z.enum(["github", "gitlab", "azure", "bitbucket", "bitbucketserver"]);
+/** The providers that can sign in through the machine's Git Credential Manager. */
+const browserProviderId = z.enum(["github", "gitlab", "azure", "bitbucket"]);
+const browserAccountShape = { provider: browserProviderId, organization: z.string().max(100) };
+const accountStatusSchema = z.object({ isConnected: z.boolean(), username: z.string() });
+
+const connectionSummarySchema = z.object({
+  id: z.string(),
+  provider: providerId,
+  label: z.string(),
+  baseUrl: z.string(),
+  organization: z.string(),
+});
+
+const newConnectionSchema = z.object({
+  provider: providerId,
+  label: z.string().min(1).max(80),
+  baseUrl: z.string().max(300),
+  organization: z.string().max(100),
+  token: z.string().min(1).max(500),
+  username: z.string().max(100).optional(),
+});
+
+const remoteRepositorySchema = z.object({
+  id: z.string(),
+  fullName: z.string(),
+  description: z.string(),
+  cloneUrl: z.string(),
+  isPrivate: z.boolean(),
+  defaultBranch: z.string(),
+  updatedAt: z.string(),
+});
+
+const machineSchema = z.object({ id: z.string(), name: z.string(), defaultCloneFolder: z.string() });
+
+const destinationShape = { destination: z.string().min(1).max(1024) };
+const cloneResult = z.object({ ok: z.boolean(), message: z.string(), path: z.string() });
+
+const modelSelectionSchema = z.object({
+  providerId: z.string().min(1),
+  model: z.string().min(1),
+  reasoningLevel: z.string(),
+  serviceTier: z.string().optional(),
+});
+
+const composeShape = { isAmend: z.boolean() };
+
 export const rpcContract = defineRpcContract({
   projects: { input: z.null(), output: z.array(z.object({ id: z.string(), name: z.string() })) },
   overview: { input: forProject({}), output: overviewSchema },
@@ -121,6 +168,43 @@ export const rpcContract = defineRpcContract({
   diff: { input: forProject(diffShape), output: diffResult },
   runAction: { input: forProject(actionShape), output: actionResult },
   patch: { input: forProject(commitShape), output: patchResult },
+  connections: { input: z.null(), output: z.array(connectionSummarySchema) },
+  addConnection: { input: newConnectionSchema, output: connectionSummarySchema },
+  removeConnection: { input: z.object({ connectionId: z.string().min(1) }), output: z.null() },
+  listRepositories: {
+    input: z.union([
+      z.object({ connectionId: z.string().min(1) }),
+      z.object({ machineId: z.string().min(1), ...browserAccountShape }),
+    ]),
+    output: z.array(remoteRepositorySchema),
+  },
+  accountStatus: { input: z.object({ machineId: z.string().min(1), ...browserAccountShape }), output: accountStatusSchema },
+  signIn: { input: z.object({ machineId: z.string().min(1), ...browserAccountShape }), output: accountStatusSchema },
+  signOut: { input: z.object({ machineId: z.string().min(1), ...browserAccountShape }), output: z.null() },
+  machines: { input: z.null(), output: z.array(machineSchema) },
+  cloneRepository: {
+    input: z.object({
+      account: z.discriminatedUnion("type", [
+        z.object({ type: z.literal("token"), connectionId: z.string().min(1) }),
+        z.object({ type: z.literal("browser"), ...browserAccountShape }),
+        z.object({ type: z.literal("none") }),
+      ]),
+      cloneUrl: z.string().min(1).max(2000),
+      machineId: z.string().min(1),
+      repositoryName: z.string().min(1).max(200),
+      addAsProject: z.boolean(),
+      ...destinationShape,
+    }),
+    output: cloneResult.extend({ projectId: z.string() }),
+  },
+  resolveConflicts: {
+    input: forProject({ selection: modelSelectionSchema, instructions: z.string().max(4000) }),
+    output: z.object({ threadId: z.string() }),
+  },
+  composeCommitMessage: {
+    input: forProject({ selection: modelSelectionSchema, ...composeShape }),
+    output: z.object({ message: z.string() }),
+  },
 });
 
 export const hostContract = defineRpcContract({
@@ -130,6 +214,33 @@ export const hostContract = defineRpcContract({
   diff: { input: forRepository(diffShape), output: diffResult },
   runAction: { input: forRepository(actionShape), output: actionResult },
   patch: { input: forRepository(commitShape), output: patchResult },
+  readCommitContext: {
+    input: forRepository(composeShape),
+    output: z.object({
+      stat: z.string(),
+      diff: z.string(),
+      isTruncated: z.boolean(),
+      recentSubjects: z.array(z.string()),
+      isAmend: z.boolean(),
+    }),
+  },
+  composeFolder: { input: z.null(), output: z.object({ path: z.string() }) },
+  accountStatus: { input: z.object(browserAccountShape), output: accountStatusSchema },
+  signIn: { input: z.object(browserAccountShape), output: accountStatusSchema },
+  signOut: { input: z.object(browserAccountShape), output: z.null() },
+  listBrowserRepositories: { input: z.object(browserAccountShape), output: z.array(remoteRepositorySchema) },
+  cloneRepository: {
+    input: z.object({
+      cloneUrl: z.string().min(1).max(2000),
+      account: z.discriminatedUnion("type", [
+        z.object({ type: z.literal("header"), authorizationHeader: z.string() }),
+        z.object({ type: z.literal("browser"), ...browserAccountShape }),
+        z.object({ type: z.literal("none") }),
+      ]),
+      ...destinationShape,
+    }),
+    output: cloneResult,
+  },
 });
 
 export type GitAction = z.infer<typeof gitActionSchema>;
@@ -139,3 +250,10 @@ export type Commit = z.infer<typeof commitSchema>;
 export type CommitDetails = z.infer<typeof commitDetailsSchema>;
 export type DiffSource = z.infer<typeof diffSourceSchema>;
 export type Project = { id: string; name: string };
+export type ConnectionSummary = z.infer<typeof connectionSummarySchema>;
+export type NewConnectionInput = z.infer<typeof newConnectionSchema>;
+export type RemoteRepositoryItem = z.infer<typeof remoteRepositorySchema>;
+export type Machine = z.infer<typeof machineSchema>;
+export type AccountStatus = z.infer<typeof accountStatusSchema>;
+export type BrowserAccount = { provider: z.infer<typeof browserProviderId>; organization: string };
+export type ModelSelection = z.infer<typeof modelSelectionSchema>;

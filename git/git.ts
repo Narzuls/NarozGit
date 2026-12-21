@@ -1,6 +1,8 @@
 import { execFile } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
+import type { CommitContext } from "../commit-message.js";
 import type { Change, Commit, CommitDetails, DiffSource, GitAction, Overview } from "../contract.js";
 
 const FIELD = "\x1f";
@@ -315,4 +317,83 @@ export async function runAction(repositoryPath: string, action: GitAction): Prom
   const result = await runGit(repositoryPath, await argumentsFor(repositoryPath, action), ACTION_TIMEOUT_MILLISECONDS);
   const message = [result.stdout, result.stderr].map((text) => text.trim()).filter(Boolean).join("\n");
   return { ok: result.exitCode === 0, message: message.slice(0, 4000) };
+}
+
+/**
+ * Clones into a new or empty folder. The token goes in through git's environment
+ * configuration, so it is not on the command line and is not written to .git/config.
+ * The machine's own credential helper is switched off, so git never opens its own sign-in
+ * window: the account saved in Git View is the only login used.
+ * An empty header means "Clone with URL": no account, so git uses its normal login and may
+ * open its own sign-in window for a private repository.
+ */
+export async function cloneRepository(
+  cloneUrl: string,
+  destination: string,
+  authorizationHeader: string,
+): Promise<{ ok: boolean; message: string; path: string }> {
+  if (!path.isAbsolute(destination)) throw new Error("Choose an absolute destination folder.");
+  if (existsSync(destination) && readdirSync(destination).length > 0) throw new Error("The destination folder is not empty.");
+  mkdirSync(path.dirname(destination), { recursive: true });
+  const hasAccount = authorizationHeader !== "";
+  const result = await new Promise<GitResult>((resolve) => {
+    execFile(
+      "git",
+      hasAccount ? ["-c", "credential.helper=", "clone", "--", cloneUrl, destination] : ["clone", "--", cloneUrl, destination],
+      {
+        env: hasAccount
+          ? {
+              ...process.env,
+              GIT_TERMINAL_PROMPT: "0",
+              GCM_INTERACTIVE: "never",
+              GIT_CONFIG_COUNT: "1",
+              GIT_CONFIG_KEY_0: "http.extraHeader",
+              GIT_CONFIG_VALUE_0: `Authorization: ${authorizationHeader}`,
+            }
+          : { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+        maxBuffer: 32 * 1024 * 1024,
+        timeout: ACTION_TIMEOUT_MILLISECONDS,
+        windowsHide: true,
+      },
+      (error, stdout, stderr) => {
+        const exitCode = error === null ? 0 : typeof error.code === "number" ? error.code : -1;
+        resolve({ exitCode, stdout, stderr: stderr || error?.message || "" });
+      },
+    );
+  });
+  const secret = authorizationHeader.replace(/^(Basic|Bearer)\s+/, "");
+  const readableOutput = [result.stdout, result.stderr].map((text) => text.trim()).filter(Boolean).join("\n");
+  const message = hasAccount ? readableOutput.replaceAll(authorizationHeader, "***").replaceAll(secret, "***") : readableOutput;
+  return { ok: result.exitCode === 0, message: message.slice(0, 4000), path: destination };
+}
+
+const MAX_COMMIT_CONTEXT_CHARACTERS = 60_000;
+
+/** What the AI needs to write a message: the staged diff, or when amending, the whole commit as it will be. */
+export async function readCommitContext(repositoryPath: string, isAmend: boolean): Promise<CommitContext> {
+  const baseCommit = isAmend ? "HEAD^" : "HEAD";
+  const base = await runGit(repositoryPath, ["rev-parse", "--verify", "-q", baseCommit]);
+  // Before the first commit (or when amending it) the base is git's empty tree. Git computes its id,
+  // which differs between SHA-1 and SHA-256 repositories.
+  const baseArgument = base.exitCode === 0 ? baseCommit : (await readGit(repositoryPath, ["hash-object", "-t", "tree", "/dev/null"])).trim();
+  const [stat, diff, subjects] = await Promise.all([
+    readGit(repositoryPath, ["diff", "--cached", "--stat", "-M", baseArgument]),
+    readGit(repositoryPath, ["diff", "--cached", "-M", baseArgument]),
+    runGit(repositoryPath, ["log", "-10", "--format=%s"]),
+  ]);
+  if (diff.trim() === "") throw new Error("Nothing is staged. Stage the files to describe first.");
+  return {
+    stat,
+    diff: diff.slice(0, MAX_COMMIT_CONTEXT_CHARACTERS),
+    isTruncated: diff.length > MAX_COMMIT_CONTEXT_CHARACTERS,
+    recentSubjects: subjects.exitCode === 0 ? lines(subjects.stdout) : [],
+    isAmend,
+  };
+}
+
+/** An empty folder for the helper agent, so it never works inside the repository. */
+export function ensureComposeFolder(): string {
+  const folder = path.join(os.tmpdir(), "git-view-compose");
+  mkdirSync(folder, { recursive: true });
+  return folder;
 }

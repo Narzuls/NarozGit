@@ -1,20 +1,40 @@
 import { experimental_Diff as Diff, useBbNavigate, useRpc } from "@get-bb/plugin-sdk/app";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { conflictedPaths } from "../conflicts";
 import type { Commit, CommitDetails, DiffSource, GitAction, Overview, Project } from "../contract";
 import type { rpcContract } from "../server";
 import { ActionDialog, type DialogRequest } from "./ActionDialog";
 import { ChangesPanel } from "./ChangesPanel";
 import { CommitList } from "./CommitList";
+import { CloneDialog } from "./CloneDialog";
 import { CommitPanel } from "./CommitPanel";
 import { GitContextMenu } from "./GitContextMenu";
 import { buildMenu, type MenuCommands, type MenuTargetKind } from "./menu";
 import { RefSidebar } from "./RefSidebar";
+import { ResolveConflictsDialog } from "./ResolveConflictsDialog";
 import { ActionButton } from "./shared";
 
 const PAGE_SIZE = 200;
 const REFRESH_MILLISECONDS = 5000;
+const LAST_PROJECT_KEY = "git-view.last-project";
 
 type SelectedDiff = { path: string; patch: string; isTruncated: boolean };
+
+function readLastProject(): string {
+  try {
+    return localStorage.getItem(LAST_PROJECT_KEY) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function writeLastProject(projectId: string): void {
+  try {
+    localStorage.setItem(LAST_PROJECT_KEY, projectId);
+  } catch {
+    // The first project is simply used next time.
+  }
+}
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -35,17 +55,24 @@ export function GitViewPage() {
   const [notice, setNotice] = useState<{ ok: boolean; message: string } | null>(null);
   const [isBusy, setIsBusy] = useState(false);
   const [soloRef, setSoloRef] = useState<string | null>(null);
+  const [isCloneOpen, setIsCloneOpen] = useState(false);
+  const [isResolveOpen, setIsResolveOpen] = useState(false);
   const navigate = useBbNavigate();
   const historyKey = useRef("");
 
   const fail = useCallback((error: unknown) => setNotice({ ok: false, message: errorText(error) }), []);
 
-  useEffect(() => {
+  /** Loads the project list; `selectId` picks a project that was just added, such as a fresh clone. */
+  const reloadProjects = useCallback((selectId?: string) => {
     rpc.call("projects").then((found) => {
       setProjects(found);
-      setProjectId((current) => current || (found[0]?.id ?? ""));
+      const remembered = readLastProject();
+      const rememberedIsStillThere = found.some((project) => project.id === remembered);
+      setProjectId((current) => selectId || current || (rememberedIsStillThere ? remembered : (found[0]?.id ?? "")));
     }, fail);
   }, []);
+
+  useEffect(() => reloadProjects(), []);
 
   /** History is only read again when a ref moved or more commits were asked for. */
   const refresh = useCallback(async () => {
@@ -74,6 +101,7 @@ export function GitViewPage() {
   }, [refresh]);
 
   function selectProject(id: string) {
+    writeLastProject(id);
     historyKey.current = "";
     setSoloRef(null);
     setProjectId(id);
@@ -178,13 +206,20 @@ export function GitViewPage() {
           Stash
         </ActionButton>
         <ActionButton disabled={isBusy} onClick={() => void refresh()}>Refresh</ActionButton>
+        <ActionButton disabled={isBusy} onClick={() => setIsCloneOpen(true)}>Clone…</ActionButton>
       </header>
 
-      {overview && overview.operation !== "none" && (
+      {overview && (overview.operation !== "none" || conflictedPaths(overview).length > 0) && (
         <div className="flex items-center gap-2 border-b border-border bg-muted p-2 text-xs">
-          A {overview.operation} is in progress. Fix conflicts in your editor, stage the files, then continue.
-          {toolbarButton("Continue", { type: "continueOperation" })}
-          {toolbarButton("Abort", { type: "abortOperation" })}
+          {overview.operation !== "none" ? `A ${overview.operation} is in progress. ` : ""}
+          {conflictedPaths(overview).length > 0
+            ? `${conflictedPaths(overview).length} file(s) have conflicts. Resolve them with AI or in your editor, stage the files, then continue.`
+            : "Stage the resolved files, then continue."}
+          {conflictedPaths(overview).length > 0 && (
+            <ActionButton disabled={isBusy} onClick={() => setIsResolveOpen(true)}>Resolve with AI…</ActionButton>
+          )}
+          {overview.operation !== "none" && toolbarButton("Continue", { type: "continueOperation" })}
+          {overview.operation !== "none" && toolbarButton("Abort", { type: "abortOperation" })}
         </div>
       )}
 
@@ -230,9 +265,9 @@ export function GitViewPage() {
               </GitContextMenu>
             )}
           </main>
-          <aside className="w-96 shrink-0 overflow-y-auto border-l border-border p-2">
+          <aside className="flex w-96 shrink-0 flex-col overflow-y-auto border-l border-border p-2">
             {selectedHash === null ? (
-              <ChangesPanel changes={overview.changes} selectedPath={diff?.path ?? null} isBusy={isBusy} onSelectFile={selectFile} onRun={run} onAsk={setDialog} />
+              <ChangesPanel projectId={projectId} changes={overview.changes} selectedPath={diff?.path ?? null} isBusy={isBusy} onSelectFile={selectFile} onRun={run} onAsk={setDialog} />
             ) : details ? (
               <CommitPanel
                 details={details}
@@ -246,6 +281,19 @@ export function GitViewPage() {
         </div>
       )}
 
+      {isCloneOpen && (
+        <CloneDialog
+          onClose={() => setIsCloneOpen(false)}
+          onCloned={(newProjectId) => {
+            setIsCloneOpen(false);
+            if (newProjectId !== "") selectProject(newProjectId);
+            reloadProjects(newProjectId);
+          }}
+        />
+      )}
+      {isResolveOpen && overview && (
+        <ResolveConflictsDialog projectId={projectId} paths={conflictedPaths(overview)} onClose={() => setIsResolveOpen(false)} />
+      )}
       {dialog && <ActionDialog request={dialog} onCancel={() => setDialog(null)} onConfirm={(action) => void run(action)} />}
     </div>
   );

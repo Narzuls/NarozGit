@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, before, test } from "node:test";
-import { readCommitDetails, readDiff, readHistory, readOverview, readPatch, runAction } from "../git/git.ts";
+import { cloneRepository, readCommitDetails, readDiff, readHistory, readOverview, readPatch, runAction } from "../git/git.ts";
+import http from "node:http";
 import { layoutGraph } from "../ui/graph-layout.ts";
 
 let repository;
@@ -109,4 +110,52 @@ test("lays a merge out on two lanes", () => {
   ]);
   assert.deepEqual(rows.map((row) => row.column), [0, 0, 1, 0]);
   assert.equal(rows[3].topEdges.length, 2);
+});
+
+test("clones into a new folder and refuses a non-empty or relative destination", async () => {
+  const parent = mkdtempSync(path.join(os.tmpdir(), "git-view-clone-"));
+  const destination = path.join(parent, "nested", "copy");
+  const result = await cloneRepository(repository, destination, "Basic c2VjcmV0");
+  assert.equal(result.ok, true);
+  assert.equal(result.path, destination);
+  assert.ok(existsSync(path.join(destination, ".git")));
+  await assert.rejects(cloneRepository(repository, destination, "Basic c2VjcmV0"), /not empty/);
+  await assert.rejects(cloneRepository(repository, "relative/folder", "Basic c2VjcmV0"), /absolute/);
+  rmSync(parent, { recursive: true, force: true });
+});
+
+test("a failed clone reports the error and never echoes the authorization header", async () => {
+  const parent = mkdtempSync(path.join(os.tmpdir(), "git-view-clone-"));
+  const result = await cloneRepository(path.join(parent, "missing-repository"), path.join(parent, "copy"), "Basic c2VjcmV0");
+  assert.equal(result.ok, false);
+  assert.notEqual(result.message, "");
+  assert.doesNotMatch(result.message, /c2VjcmV0/);
+  rmSync(parent, { recursive: true, force: true });
+});
+
+test("a clone sends the saved token on every request and never falls back to the machine's own login", async () => {
+  const requests = [];
+  const server = http.createServer((request, response) => {
+    requests.push(request.headers.authorization ?? "none");
+    response.statusCode = 401;
+    response.setHeader("WWW-Authenticate", 'Basic realm="test"');
+    response.end("denied");
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const parent = mkdtempSync(path.join(os.tmpdir(), "git-view-clone-"));
+  const result = await cloneRepository(`http://127.0.0.1:${server.address().port}/r.git`, path.join(parent, "copy"), "Basic dG9rZW4=");
+  server.close();
+  rmSync(parent, { recursive: true, force: true });
+  assert.equal(result.ok, false);
+  assert.ok(requests.length > 0);
+  assert.deepEqual([...new Set(requests)], ["Basic dG9rZW4="]);
+});
+
+test("Clone with URL (empty header) clones without any account", async () => {
+  const parent = mkdtempSync(path.join(os.tmpdir(), "git-view-clone-"));
+  const destination = path.join(parent, "plain");
+  const result = await cloneRepository(repository, destination, "");
+  assert.equal(result.ok, true);
+  assert.ok(existsSync(path.join(destination, ".git")));
+  rmSync(parent, { recursive: true, force: true });
 });

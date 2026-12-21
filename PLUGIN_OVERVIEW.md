@@ -1,1 +1,1 @@
-Commit graph, branches, tags, stashes and git actions for your projects.
+Commit graph, branches, tags, stashes and git actions for your projects. Clone from GitHub, GitLab and Azure DevOps, and resolve merge conflicts with an AI model you choose.
